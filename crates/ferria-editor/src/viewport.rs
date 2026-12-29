@@ -1,4 +1,4 @@
-//! Viewport: камера, ввод, гизмо по локальным осям объекта (Move/Rotate/Scale).
+//! Viewport: камера, ввод, гизмо по локальным осям, учёт блокировки.
 
 use crate::gpu::{FerriaCallback, RenderData, Vertex2D, Vertex3D, VertexLine};
 use crate::scene::{EntityKind, Scene};
@@ -82,6 +82,10 @@ impl Default for ViewportState {
     }
 }
 
+fn is_locked(scene: &Scene, id: u64) -> bool {
+    scene.entities.iter().find(|e| e.id == id).map(|e| e.locked).unwrap_or(false)
+}
+
 fn project(vp: Mat4, rect: Rect, p: Vec3) -> Option<Pos2> {
     let clip = vp * p.extend(1.0);
     if clip.w <= 0.01 { return None; }
@@ -156,14 +160,12 @@ fn ring_points(center: Vec3, axis: Vec3, radius: f32, segments: usize) -> Vec<Ve
     pts
 }
 
-// Мировые направления локальных осей объекта (с учётом иерархии поворотов)
 fn local_axes_3d(scene: &Scene, id: u64) -> [Vec3; 3] {
     let world = scene.world_matrix(id);
     let (_, rot, _) = world.to_scale_rotation_translation();
     [rot * Vec3::X, rot * Vec3::Y, rot * Vec3::Z]
 }
 
-// Локальные X/Y в плоскости XY для 2D
 fn local_axes_2d(scene: &Scene, id: u64) -> [Vec3; 2] {
     let axes = local_axes_3d(scene, id);
     let x = Vec3::new(axes[0].x, axes[0].y, 0.0).normalize_or_zero();
@@ -175,7 +177,7 @@ fn pick_3d(scene: &Scene, vp: Mat4, rect: Rect, pos: Pos2) -> Option<u64> {
     let cube = unit_cube();
     let mut best: Option<(f32, u64)> = None;
     for e in &scene.entities {
-        if !scene.is_effectively_visible(e.id) || !entity_in_mode(e.kind, ViewMode::ThreeD) { continue; }
+        if !scene.is_effectively_visible(e.id) || !entity_in_mode(e.kind, ViewMode::ThreeD) || e.locked { continue; }
         let wp = scene.world_position(e.id);
         let Some(center_sp) = project(vp, rect, wp) else { continue; };
         let d_center = (center_sp - pos).length();
@@ -204,6 +206,7 @@ fn pick_3d(scene: &Scene, vp: Mat4, rect: Rect, pos: Pos2) -> Option<u64> {
 }
 
 fn hit_gizmo_3d(scene: &Scene, id: u64, mode: GizmoMode, vp: Mat4, rect: Rect, pos: Pos2) -> Option<GizmoPart> {
+    if is_locked(scene, id) { return None; }
     let center_w = scene.world_position(id);
     let center_s = project(vp, rect, center_w)?;
     let axes = local_axes_3d(scene, id);
@@ -229,11 +232,7 @@ fn hit_gizmo_3d(scene: &Scene, id: u64, mode: GizmoMode, vp: Mat4, rect: Rect, p
         }
         GizmoMode::Rotate => {
             for (i, axis) in axes.iter().enumerate() {
-                let part = match i {
-                    0 => GizmoPart::RingX,
-                    1 => GizmoPart::RingY,
-                    _ => GizmoPart::RingZ,
-                };
+                let part = match i { 0 => GizmoPart::RingX, 1 => GizmoPart::RingY, _ => GizmoPart::RingZ };
                 let ring = ring_points(center_w, *axis, len * 0.8, 32);
                 let mut min_d = f32::INFINITY;
                 for w in ring.windows(2) {
@@ -250,6 +249,7 @@ fn hit_gizmo_3d(scene: &Scene, id: u64, mode: GizmoMode, vp: Mat4, rect: Rect, p
 }
 
 fn hit_gizmo_2d(scene: &Scene, id: u64, mode: GizmoMode, rect: Rect, state: &ViewportState, pos: Pos2) -> Option<GizmoPart> {
+    if is_locked(scene, id) { return None; }
     let center_w = scene.world_position(id);
     let center_s = world_to_screen_2d(center_w, rect, state);
     let axes = local_axes_2d(scene, id);
@@ -297,6 +297,7 @@ fn apply_gizmo_3d(
     scene: &mut Scene, id: u64, part: GizmoPart, mode: GizmoMode,
     vp: Mat4, rect: Rect, delta: Vec2, state: &mut ViewportState, cur_pos: Option<Pos2>,
 ) {
+    if is_locked(scene, id) { return; }
     let Some(idx) = gizmo_idx(part) else { return; };
     let center_w = scene.world_position(id);
     let Some(center_s) = project(vp, rect, center_w) else { return; };
@@ -334,11 +335,7 @@ fn apply_gizmo_3d(
                 let dot = v1.dot(v2);
                 let angle = -cross.atan2(dot);
 
-                let local_axis = match idx {
-                    0 => Vec3::X,
-                    1 => Vec3::Y,
-                    _ => Vec3::Z,
-                };
+                let local_axis = match idx { 0 => Vec3::X, 1 => Vec3::Y, _ => Vec3::Z };
                 if let Some(e) = scene.entities.iter_mut().find(|e| e.id == id) {
                     let ry = e.transform.rotation_deg[1].to_radians();
                     let rx = e.transform.rotation_deg[0].to_radians();
@@ -358,6 +355,7 @@ fn apply_gizmo_2d(
     scene: &mut Scene, id: u64, part: GizmoPart, mode: GizmoMode,
     rect: Rect, delta: Vec2, state: &mut ViewportState, cur_pos: Option<Pos2>,
 ) {
+    if is_locked(scene, id) { return; }
     let Some(idx) = gizmo_idx(part) else { return; };
     let center_w = scene.world_position(id);
     let center_s = world_to_screen_2d(center_w, rect, state);
@@ -400,6 +398,7 @@ fn apply_gizmo_2d(
 }
 
 fn draw_gizmo_3d(scene: &Scene, id: u64, state: &ViewportState, data: &mut RenderData) {
+    if is_locked(scene, id) { return; }
     let center_w = scene.world_position(id);
     let axes = local_axes_3d(scene, id);
     let len = 1.5;
@@ -453,11 +452,7 @@ fn draw_gizmo_3d(scene: &Scene, id: u64, state: &ViewportState, data: &mut Rende
         }
         GizmoMode::Rotate => {
             for (i, axis) in axes.iter().enumerate() {
-                let part = match i {
-                    0 => GizmoPart::RingX,
-                    1 => GizmoPart::RingY,
-                    _ => GizmoPart::RingZ,
-                };
+                let part = match i { 0 => GizmoPart::RingX, 1 => GizmoPart::RingY, _ => GizmoPart::RingZ };
                 let col = highlight(part);
                 let ring = ring_points(center_w, *axis, len * 0.8, 32);
                 for w in ring.windows(2) {
@@ -470,6 +465,7 @@ fn draw_gizmo_3d(scene: &Scene, id: u64, state: &ViewportState, data: &mut Rende
 }
 
 fn draw_gizmo_2d(scene: &Scene, id: u64, state: &ViewportState, data: &mut RenderData) {
+    if is_locked(scene, id) { return; }
     let center_w = scene.world_position(id);
     let axes = local_axes_2d(scene, id);
     let len = 0.9;
@@ -543,9 +539,6 @@ pub fn render_viewport(
     state.cam.fov_y_deg = settings.camera_fov;
     let sens = settings.camera_sensitivity.clamp(0.2, 4.0);
 
-    if ui.input(|i| i.key_pressed(egui::Key::W)) { state.gizmo_mode = GizmoMode::Translate; }
-    if ui.input(|i| i.key_pressed(egui::Key::E)) { state.gizmo_mode = GizmoMode::Rotate; }
-    if ui.input(|i| i.key_pressed(egui::Key::R)) { state.gizmo_mode = GizmoMode::Scale; }
 
     ui.horizontal(|ui| {
         ui.strong(match view_mode { ViewMode::TwoD => "2D Viewport", ViewMode::ThreeD => "3D Viewport" });
@@ -593,6 +586,8 @@ pub fn render_viewport(
     let vp = state.cam.view_proj(aspect);
     let mut data = RenderData::default();
 
+    let sel_locked = scene.selected_id.map(|id| is_locked(scene, id)).unwrap_or(false);
+
     match view_mode {
         ViewMode::ThreeD => {
             if response.dragged_by(egui::PointerButton::Secondary) && !shift {
@@ -607,22 +602,24 @@ pub fn render_viewport(
                 state.cam.target += up * (delta.y * speed);
             }
 
-            if let Some(sel) = scene.selected_id {
-                state.hover_gizmo = response.hover_pos()
-                    .and_then(|p| hit_gizmo_3d(scene, sel, state.gizmo_mode, vp, rect, p));
-            } else {
-                state.hover_gizmo = None;
-            }
+            if !sel_locked {
+                if let Some(sel) = scene.selected_id {
+                    state.hover_gizmo = response.hover_pos()
+                        .and_then(|p| hit_gizmo_3d(scene, sel, state.gizmo_mode, vp, rect, p));
+                } else { state.hover_gizmo = None; }
+            } else { state.hover_gizmo = None; }
 
             if response.drag_started_by(egui::PointerButton::Primary) {
                 if let Some(pos) = response.interact_pointer_pos() {
                     let mut handled = false;
-                    if let Some(sel) = scene.selected_id {
-                        if let Some(part) = hit_gizmo_3d(scene, sel, state.gizmo_mode, vp, rect, pos) {
-                            state.active_gizmo = Some(part);
-                            state.drag_3d_entity = None;
-                            state.last_pointer_pos = Some(pos);
-                            handled = true;
+                    if !sel_locked {
+                        if let Some(sel) = scene.selected_id {
+                            if let Some(part) = hit_gizmo_3d(scene, sel, state.gizmo_mode, vp, rect, pos) {
+                                state.active_gizmo = Some(part);
+                                state.drag_3d_entity = None;
+                                state.last_pointer_pos = Some(pos);
+                                handled = true;
+                            }
                         }
                     }
                     if !handled {
@@ -645,16 +642,18 @@ pub fn render_viewport(
                     }
                     state.last_pointer_pos = cur_pos;
                 } else if let Some(id) = state.drag_3d_entity {
-                    let fov = state.cam.fov_y_deg.to_radians();
-                    let world_h = 2.0 * state.cam.distance * (fov * 0.5).tan();
-                    let wpp = world_h / rect.height().max(1.0);
-                    let (right, up) = state.cam.basis();
-                    let world_delta = right * (delta.x * wpp) + up * (-delta.y * wpp);
-                    let local_delta = scene.world_delta_to_local(id, world_delta);
-                    if let Some(e) = scene.entities.iter_mut().find(|e| e.id == id) {
-                        e.transform.position[0] += local_delta.x;
-                        e.transform.position[1] += local_delta.y;
-                        e.transform.position[2] += local_delta.z;
+                    if !is_locked(scene, id) {
+                        let fov = state.cam.fov_y_deg.to_radians();
+                        let world_h = 2.0 * state.cam.distance * (fov * 0.5).tan();
+                        let wpp = world_h / rect.height().max(1.0);
+                        let (right, up) = state.cam.basis();
+                        let world_delta = right * (delta.x * wpp) + up * (-delta.y * wpp);
+                        let local_delta = scene.world_delta_to_local(id, world_delta);
+                        if let Some(e) = scene.entities.iter_mut().find(|e| e.id == id) {
+                            e.transform.position[0] += local_delta.x;
+                            e.transform.position[1] += local_delta.y;
+                            e.transform.position[2] += local_delta.z;
+                        }
                     }
                 }
             }
@@ -665,11 +664,10 @@ pub fn render_viewport(
             }
             if response.clicked_by(egui::PointerButton::Primary) {
                 if let Some(pos) = response.interact_pointer_pos() {
-                    if let Some(sel) = scene.selected_id {
-                        if hit_gizmo_3d(scene, sel, state.gizmo_mode, vp, rect, pos).is_none() {
-                            scene.selected_id = pick_3d(scene, vp, rect, pos);
-                        }
-                    } else {
+                    let over_gizmo = !sel_locked && scene.selected_id
+                        .and_then(|sel| hit_gizmo_3d(scene, sel, state.gizmo_mode, vp, rect, pos))
+                        .is_some();
+                    if !over_gizmo {
                         scene.selected_id = pick_3d(scene, vp, rect, pos);
                     }
                 }
@@ -781,7 +779,9 @@ pub fn render_viewport(
             }
 
             if let Some(sel) = scene.selected_id {
-                draw_gizmo_3d(scene, sel, state, &mut data);
+                if !is_locked(scene, sel) {
+                    draw_gizmo_3d(scene, sel, state, &mut data);
+                }
             }
         }
         ViewMode::TwoD => {
@@ -800,7 +800,7 @@ pub fn render_viewport(
                 let world_p = Vec3::new(wx, wy, 0.0);
                 let mut best: Option<(f32, u64)> = None;
                 for e in scene.entities.iter().rev() {
-                    if !scene.is_effectively_visible(e.id) || !entity_in_mode(e.kind, view_mode) { continue; }
+                    if !scene.is_effectively_visible(e.id) || !entity_in_mode(e.kind, view_mode) || e.locked { continue; }
                     let world = scene.world_matrix(e.id);
                     let local_p = world.inverse().transform_point3(world_p);
                     let hit = match e.kind {
@@ -821,22 +821,24 @@ pub fn render_viewport(
                 best.map(|(_, id)| id)
             };
 
-            if let Some(sel) = scene.selected_id {
-                state.hover_gizmo = response.hover_pos()
-                    .and_then(|p| hit_gizmo_2d(scene, sel, state.gizmo_mode, rect, state, p));
-            } else {
-                state.hover_gizmo = None;
-            }
+            if !sel_locked {
+                if let Some(sel) = scene.selected_id {
+                    state.hover_gizmo = response.hover_pos()
+                        .and_then(|p| hit_gizmo_2d(scene, sel, state.gizmo_mode, rect, state, p));
+                } else { state.hover_gizmo = None; }
+            } else { state.hover_gizmo = None; }
 
             if response.drag_started_by(egui::PointerButton::Primary) {
                 if let Some(pos) = response.interact_pointer_pos() {
                     let mut handled = false;
-                    if let Some(sel) = scene.selected_id {
-                        if let Some(part) = hit_gizmo_2d(scene, sel, state.gizmo_mode, rect, state, pos) {
-                            state.active_gizmo = Some(part);
-                            state.drag_2d_entity = None;
-                            state.last_pointer_pos = Some(pos);
-                            handled = true;
+                    if !sel_locked {
+                        if let Some(sel) = scene.selected_id {
+                            if let Some(part) = hit_gizmo_2d(scene, sel, state.gizmo_mode, rect, state, pos) {
+                                state.active_gizmo = Some(part);
+                                state.drag_2d_entity = None;
+                                state.last_pointer_pos = Some(pos);
+                                handled = true;
+                            }
                         }
                     }
                     if !handled {
@@ -859,11 +861,13 @@ pub fn render_viewport(
                     }
                     state.last_pointer_pos = cur_pos;
                 } else if let Some(id) = state.drag_2d_entity {
-                    let world_delta = Vec3::new(delta.x / k, -delta.y / k, 0.0);
-                    let local_delta = scene.world_delta_to_local(id, world_delta);
-                    if let Some(e) = scene.entities.iter_mut().find(|e| e.id == id) {
-                        e.transform.position[0] += local_delta.x;
-                        e.transform.position[1] += local_delta.y;
+                    if !is_locked(scene, id) {
+                        let world_delta = Vec3::new(delta.x / k, -delta.y / k, 0.0);
+                        let local_delta = scene.world_delta_to_local(id, world_delta);
+                        if let Some(e) = scene.entities.iter_mut().find(|e| e.id == id) {
+                            e.transform.position[0] += local_delta.x;
+                            e.transform.position[1] += local_delta.y;
+                        }
                     }
                 }
             }
@@ -874,11 +878,10 @@ pub fn render_viewport(
             }
             if response.clicked_by(egui::PointerButton::Primary) {
                 if let Some(pos) = response.interact_pointer_pos() {
-                    if let Some(sel) = scene.selected_id {
-                        if hit_gizmo_2d(scene, sel, state.gizmo_mode, rect, state, pos).is_none() {
-                            scene.selected_id = hit_test(pos, scene);
-                        }
-                    } else {
+                    let over_gizmo = !sel_locked && scene.selected_id
+                        .and_then(|sel| hit_gizmo_2d(scene, sel, state.gizmo_mode, rect, state, pos))
+                        .is_some();
+                    if !over_gizmo {
                         scene.selected_id = hit_test(pos, scene);
                     }
                 }
@@ -975,7 +978,9 @@ pub fn render_viewport(
             }
 
             if let Some(sel) = scene.selected_id {
-                draw_gizmo_2d(scene, sel, state, &mut data);
+                if !is_locked(scene, sel) {
+                    draw_gizmo_2d(scene, sel, state, &mut data);
+                }
             }
         }
     }
@@ -1019,3 +1024,4 @@ fn world_xy(world: Mat4, corner: (f32, f32)) -> [f32; 2] {
     let p = world.transform_point3(Vec3::new(corner.0, corner.1, 0.0));
     [p.x, p.y]
 }
+

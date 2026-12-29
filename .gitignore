@@ -2,4 +2,3 @@
 Cargo.lock
 *.pdb
 **/*.rs.bk
-.directory

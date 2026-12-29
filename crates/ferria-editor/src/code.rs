@@ -1,7 +1,8 @@
-//! Вкладка кода: скрипты проекта, языки, LuaJIT, resizable-консоль.
+//! Вкладка кода: просмотр выбранного файла, запуск LuaJIT, открытие во внешнем редакторе.
+//! Файл попадает сюда через «Файлы» → «Открыть в коде».
 
 use eframe::egui;
-use ferria_core::{CodeEditorBackend, EngineSettings, ScriptLanguage};
+use ferria_core::{CodeEditorBackend, EngineSettings};
 use ferria_scripting::LuaRuntime;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,43 +11,30 @@ use std::process::Command;
 pub struct CodeState {
     pub open_file: Option<PathBuf>,
     pub buffer: String,
-    pub saved_buffer: String,
     pub console_logs: Vec<String>,
     pub lua: Option<LuaRuntime>,
-    pub language_filter: String,
+    pub console_height: f32,
 }
 
 impl CodeState {
-    pub fn new(project_root: &Path) -> Self {
-        let mut state = Self {
-            open_file: None, buffer: String::new(), saved_buffer: String::new(),
-            console_logs: Vec::new(), lua: LuaRuntime::new().ok(), language_filter: "all".into(),
-        };
-        let mut files = Vec::new();
-        collect_files(&project_root.join("scripts"), &mut files);
-        files.sort();
-        if let Some(first) = files.first() { state.load_file(first); }
-        state
+    pub fn new(_project_root: &Path) -> Self {
+        Self {
+            open_file: None,
+            buffer: String::new(),
+            console_logs: Vec::new(),
+            lua: LuaRuntime::new().ok(),
+            console_height: 140.0_f32,
+        }
     }
 
     pub fn load_file(&mut self, path: &Path) {
         match fs::read_to_string(path) {
             Ok(text) => {
-                self.buffer = text.clone();
-                self.saved_buffer = text;
+                self.buffer = text;
                 self.open_file = Some(path.to_path_buf());
             }
             Err(e) => self.console_logs.push(format!("Ошибка чтения {}: {e}", path.display())),
         }
-    }
-
-    pub fn is_dirty(&self) -> bool { self.buffer != self.saved_buffer }
-
-    pub fn save(&mut self) -> Result<(), String> {
-        let path = self.open_file.as_ref().ok_or_else(|| "Файл не выбран".to_string())?;
-        fs::write(path, &self.buffer).map_err(|e| format!("Ошибка записи: {e}"))?;
-        self.saved_buffer = self.buffer.clone();
-        Ok(())
     }
 
     pub fn run_lua(&mut self) -> Result<(), String> {
@@ -64,7 +52,6 @@ impl CodeState {
     pub fn launch_external(&mut self, backend: CodeEditorBackend) -> Result<(), String> {
         let path = self.open_file.as_ref().ok_or_else(|| "Сначала откройте файл".to_string())?;
         let cmds: &[&str] = match backend {
-            CodeEditorBackend::BuiltIn => return Ok(()),
             CodeEditorBackend::VsCode => &["code", "vscode", "codium"],
             CodeEditorBackend::Neovim => &["nvim"],
             CodeEditorBackend::Helix => &["hx"],
@@ -98,9 +85,18 @@ pub fn lang_of(path: &Path) -> &'static str {
         _ => "other",
     }
 }
+
 pub fn lang_label(l: &str) -> &'static str {
-    match l { "lua" => "LUA", "rust" => "RS", "cpp" => "C/C++", "json" => "JSON", "text" => "TXT", _ => "FILE" }
+    match l {
+        "lua" => "LUA",
+        "rust" => "RS",
+        "cpp" => "C/C++",
+        "json" => "JSON",
+        "text" => "TXT",
+        _ => "FILE",
+    }
 }
+
 pub fn lang_color(l: &str) -> egui::Color32 {
     match l {
         "lua" => egui::Color32::from_rgb(100, 160, 255),
@@ -111,80 +107,27 @@ pub fn lang_color(l: &str) -> egui::Color32 {
     }
 }
 
+fn editor_name(backend: CodeEditorBackend) -> &'static str {
+    match backend {
+        CodeEditorBackend::VsCode => "VS Code",
+        CodeEditorBackend::Neovim => "Neovim",
+        CodeEditorBackend::Helix => "Helix",
+    }
+}
+
 pub fn render_code_tab(
     ui: &mut egui::Ui,
-    project_root: &Path,
+    _project_root: &Path,
     code: &mut CodeState,
     settings: &EngineSettings,
     status: &mut String,
 ) {
-    let scripts_dir = project_root.join("scripts");
-    let _ = fs::create_dir_all(&scripts_dir);
-
-    egui::SidePanel::left("code_scripts_panel")
+    // Консоль снизу: сохраняем её высоту между кадрами/вкладками
+    let mut new_height = code.console_height;
+    let console_resp = egui::TopBottomPanel::bottom("code_console_panel")
         .resizable(true)
-        .default_width(230.0_f32)
-        .show_inside(ui, |ui| {
-            ui.heading("Скрипты проекта");
-            ui.add_space(4.0_f32);
-            ui.horizontal(|ui| {
-                ui.label("Фильтр:");
-                egui::ComboBox::from_id_salt("code_lang_filter")
-                    .selected_text(match code.language_filter.as_str() {
-                        "lua" => "Lua", "rust" => "Rust", "cpp" => "C/C++", _ => "Все",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut code.language_filter, "all".into(), "Все");
-                        ui.selectable_value(&mut code.language_filter, "lua".into(), "Lua");
-                        ui.selectable_value(&mut code.language_filter, "rust".into(), "Rust");
-                        ui.selectable_value(&mut code.language_filter, "cpp".into(), "C/C++");
-                    });
-            });
-            ui.horizontal(|ui| {
-                if ui.button("+ Новый").clicked() {
-                    let (ext, template) = match settings.script_language {
-                        ScriptLanguage::Lua => ("lua", "print(\"Hello from Ferria Engine (LuaJIT)!\")\n"),
-                        ScriptLanguage::Rust => ("rs", "fn main() {\n    println!(\"Hello from Ferria Engine (Rust)!\");\n}\n"),
-                        ScriptLanguage::Cpp => ("cpp", "#include <cstdio>\nint main() {\n    printf(\"Hello from Ferria Engine (C/C++)!\\n\");\n    return 0;\n}\n"),
-                    };
-                    let mut path = scripts_dir.join(format!("script.{ext}"));
-                    let mut i = 1;
-                    while path.exists() { path = scripts_dir.join(format!("script_{i}.{ext}")); i += 1; }
-                    match fs::write(&path, template) {
-                        Ok(()) => { *status = format!("Создан {}", path.display()); code.load_file(&path); }
-                        Err(e) => *status = format!("Ошибка создания файла: {e}"),
-                    }
-                }
-                ui.label(format!("язык: {}", match settings.script_language {
-                    ScriptLanguage::Lua => "Lua", ScriptLanguage::Rust => "Rust", ScriptLanguage::Cpp => "C/C++",
-                }));
-            });
-            ui.separator();
-
-            let mut files = Vec::new();
-            collect_files(&scripts_dir, &mut files);
-            files.sort();
-            let filter = code.language_filter.clone();
-            egui::ScrollArea::vertical().id_salt("code_scripts_scroll").show(ui, |ui| {
-                for path in files {
-                    let lang = lang_of(&path);
-                    if filter != "all" && lang != filter { continue; }
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    let selected = code.open_file.as_ref() == Some(&path);
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(lang_label(lang)).monospace().color(lang_color(lang)));
-                        if ui.selectable_label(selected, format!("{name}")).clicked() {
-                            code.load_file(&path);
-                            *status = format!("Открыт файл: {}", path.display());
-                        }
-                    });
-                }
-            });
-        });
-
-    egui::TopBottomPanel::bottom("code_console_panel")
-        .resizable(true)
-        .default_height(140.0_f32)
+        .default_height(code.console_height)
+        .min_height(60.0_f32)
         .show_inside(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.strong("Консоль / вывод скрипта");
@@ -194,54 +137,74 @@ pub fn render_code_tab(
             egui::ScrollArea::vertical()
                 .id_salt("code_console_scroll")
                 .stick_to_bottom(true)
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for line in &code.console_logs { ui.monospace(line); }
                 });
         });
+    let h = console_resp.response.rect.height();
+    if h.is_finite() && h > 40.0_f32 {
+        new_height = h;
+    }
+    code.console_height = new_height;
 
     egui::CentralPanel::default().show_inside(ui, |ui| {
+        if code.open_file.is_none() {
+            ui.add_space(20.0_f32);
+            ui.weak("Файл не выбран.");
+            ui.weak("Откройте его во вкладке «Файлы»: двойной клик или ПКМ → «Открыть в коде».");
+            return;
+        }
+
         let lang = code.open_file.as_deref().map(lang_of).unwrap_or("other");
+        let ed_name = editor_name(settings.code_editor);
+
         ui.horizontal(|ui| {
             let fname = code.open_file.as_ref().and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "<файл не выбран>".into());
-            ui.strong(format!("{}{}", fname, if code.is_dirty() { " *" } else { "" }));
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "<файл не выбран>".into());
+            ui.strong(fname);
             ui.label(egui::RichText::new(lang_label(lang)).monospace().color(lang_color(lang)));
             ui.separator();
-            if ui.button("Сохранить").clicked() {
-                match code.save() { Ok(()) => *status = "Файл сохранён".into(), Err(e) => *status = e }
-            }
             if ui.button("Перечитать").clicked() {
-                if let Some(p) = code.open_file.clone() { code.load_file(&p); *status = "Файл перечитан".into(); }
+                if let Some(p) = code.open_file.clone() {
+                    code.load_file(&p);
+                    *status = "Файл перечитан".into();
+                }
             }
             let can_run = lang == "lua";
             let run_btn = ui.add_enabled(can_run, egui::Button::new("▶ Запустить (LuaJIT)"));
-            if run_btn.on_hover_text("Запуск пока поддерживается только для LuaJIT").clicked() {
-                match code.run_lua() { Ok(()) => *status = "LuaJIT скрипт выполнен".into(), Err(e) => *status = e }
+            if run_btn.on_hover_text("Запуск поддерживается только для LuaJIT").clicked() {
+                match code.run_lua() {
+                    Ok(()) => *status = "LuaJIT скрипт выполнен".into(),
+                    Err(e) => *status = e,
+                }
             }
             ui.separator();
-            if settings.code_editor != CodeEditorBackend::BuiltIn
-                && ui.button("Открыть во внешнем редакторе").clicked()
-            {
+            if ui.button(format!("Открыть в {}", ed_name)).clicked() {
                 match code.launch_external(settings.code_editor) {
-                    Ok(()) => *status = "Внешний редактор запущен".into(),
+                    Ok(()) => *status = format!("Запущен {}", ed_name),
                     Err(e) => *status = e,
                 }
             }
         });
         ui.separator();
 
-        let interactive = settings.code_editor == CodeEditorBackend::BuiltIn;
         egui::ScrollArea::both()
             .id_salt("code_editor_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let mut te = egui::TextEdit::multiline(&mut code.buffer)
-                    .code_editor().desired_width(f32::INFINITY).desired_rows(24);
-                if !interactive { te = te.interactive(false); }
-                ui.add(te);
+                ui.add(
+                    egui::TextEdit::multiline(&mut code.buffer)
+                        .code_editor()
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(24)
+                        .interactive(false),
+                );
             });
-        if !interactive {
-            ui.weak("Выбран внешний редактор — нажми «Открыть во внешнем редакторе».");
-        }
+
+        ui.weak(format!(
+            "Только просмотр. Редактирование — во внешнем редакторе ({ed_name}); после сохранения нажми «Перечитать»."
+        ));
     });
 }
