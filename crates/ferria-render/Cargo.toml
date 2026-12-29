@@ -1,0 +1,10 @@
+[package]
+name = "ferria-render"
+version.workspace = true
+edition.workspace = true
+[dependencies]
+ferria-core = { path = "../ferria-core" }
+ferria-platform = { path = "../ferria-platform" }
+wgpu.workspace = true
+glam.workspace = true
+log.workspace = true

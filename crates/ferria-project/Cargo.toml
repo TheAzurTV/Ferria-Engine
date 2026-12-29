@@ -1,0 +1,9 @@
+[package]
+name = "ferria-project"
+version.workspace = true
+edition.workspace = true
+[dependencies]
+ferria-core = { path = "../ferria-core" }
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true

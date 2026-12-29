@@ -1,0 +1,8 @@
+[package]
+name = "ferria-scripting"
+version.workspace = true
+edition.workspace = true
+[dependencies]
+ferria-core = { path = "../ferria-core" }
+mlua.workspace = true
+log.workspace = true

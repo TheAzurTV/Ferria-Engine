@@ -1,0 +1,20 @@
+[package]
+name = "ferria-editor"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ferria-core = { path = "../ferria-core" }
+ferria-project = { path = "../ferria-project" }
+ferria-render = { path = "../ferria-render" }
+ferria-scripting = { path = "../ferria-scripting" }
+egui.workspace = true
+eframe.workspace = true
+egui-wgpu.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+rfd.workspace = true
+glam.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true

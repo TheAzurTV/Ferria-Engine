@@ -1,0 +1,8 @@
+[package]
+name = "ferria-platform"
+version.workspace = true
+edition.workspace = true
+[dependencies]
+ferria-core = { path = "../ferria-core" }
+winit.workspace = true
+log.workspace = true
